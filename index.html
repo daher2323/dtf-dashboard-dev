@@ -17189,7 +17189,7 @@ function _rdyPickerHTML() {
     // The match list is a dropdown under the box, shown only while there is a query:
     // nobody browsed 373 rows, and an always-open list sat on top of the selection table.
     + '<div id="rdy-searchwrap" style="position:relative;">'
-    +   '<input id="rdy-search" type="search" placeholder="Search ' + rmoBlocks.length + ' products, e.g. Fresh Supps" value="' + esc(rdyQuery) + '" oninput="rdyFilter(this.value)" onfocus="rdyDropShow()" onkeydown="if(event.key===\'Escape\'){rdyDropHide();this.blur();}" autocomplete="off" style="width:100%;box-sizing:border-box;padding:8px 10px;border-radius:6px;border:0.5px solid #444441;background:#1e2124;color:#e8e6e0;font-size:13px;font-family:system-ui;">'
+    +   '<input id="rdy-search" type="search" placeholder="Search ' + rmoBlocks.length + ' products, e.g. Alpha Lion" value="' + esc(rdyQuery) + '" oninput="rdyFilter(this.value)" onfocus="rdyDropShow()" onkeydown="if(event.key===\'Escape\'){rdyDropHide();this.blur();}" autocomplete="off" style="width:100%;box-sizing:border-box;padding:8px 10px;border-radius:6px;border:0.5px solid #444441;background:#1e2124;color:#e8e6e0;font-size:13px;font-family:system-ui;">'
     +   '<div id="rdy-drop" style="display:' + (open ? 'block' : 'none') + ';position:absolute;top:calc(100% + 4px);left:0;right:0;z-index:40;background:#1e2124;border:0.5px solid #444441;border-radius:8px;box-shadow:0 10px 28px rgba(0,0,0,.55);overflow:hidden;">'
     +     '<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;padding:6px 10px;border-bottom:0.5px solid #2c2c2a;background:#141618;">'
     +       '<span id="rdy-nmatch" style="font-size:11px;color:#888780;font-family:system-ui;">' + _rdyMatchCountTxt(shown) + '</span>'
