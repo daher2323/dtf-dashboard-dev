@@ -15272,14 +15272,23 @@ function matReceivedHTML(m, idx, unit) {
       + '<div id="mat-rec-drill-' + idx + '"></div>'
     : '';
 
-  // Quarters: the whole log, not just the window, like the Usage tab's quarter table.
-  var curQk = getQuarterKey(new Date()), qtr = {};
-  rows.forEach(function(x){ var q = getQuarterKey(x.date); qtr[q] = (qtr[q] || 0) + x.qty; });
-  var startQk = getQuarterKey(receivingStart), qks = [];
-  var dq = new Date(receivingStart.getFullYear(), Math.floor(receivingStart.getMonth() / 3) * 3, 1);
-  // A log that opens more than two weeks into its first quarter has a part-quarter there.
-  var firstPartial = (receivingStart - dq) > 14 * 86400000;
-  while (getQuarterKey(dq) <= curQk) { qks.push(getQuarterKey(dq)); dq.setMonth(dq.getMonth() + 3); }
+  // Quarters over the same months as the chart, like the Usage tab's quarter table. Where
+  // the window (or the log) opens partway into a quarter, that quarter holds only part of
+  // its receipts: it is marked partial and the quarter after it is not compared to it.
+  var curQk = getQuarterKey(new Date()), qtr = {}, qtrN = {};
+  winRows.forEach(function(x){ var q = getQuarterKey(x.date); qtr[q] = (qtr[q] || 0) + x.qty; qtrN[q] = (qtrN[q] || 0) + 1; });
+  var qks = [], startQk = '', firstPartial = false, fromTxt = '';
+  if (keys.length) {
+    var winStart = new Date(+keys[0].split('-')[0], +keys[0].split('-')[1] - 1, 1);
+    var qFrom = receivingStart > winStart ? receivingStart : winStart;
+    var dq = new Date(qFrom.getFullYear(), Math.floor(qFrom.getMonth() / 3) * 3, 1);
+    startQk = getQuarterKey(dq);
+    // More than two weeks in counts as a part-quarter (the log opened Jan 5, which doesn't).
+    firstPartial = (qFrom - dq) > 14 * 86400000;
+    fromTxt = (qFrom === receivingStart ? 'log starts ' : 'window starts ')
+      + qFrom.toLocaleDateString('en-US', { month:'short', day:'numeric' });
+    while (getQuarterKey(dq) <= curQk) { qks.push(getQuarterKey(dq)); dq.setMonth(dq.getMonth() + 3); }
+  }
   var maxQ = Math.max.apply(null, qks.map(function(q){ return qtr[q] || 0; })) || 1;
   var tdB = 'padding:6px 10px;border-bottom:0.5px solid #2c2c2a;white-space:nowrap;font-size:12px;';
   var qRows = qks.map(function(qk, qi){
@@ -15288,7 +15297,7 @@ function matReceivedHTML(m, idx, unit) {
     var prev = qi > 0 && !(qks[qi - 1] === startQk && firstPartial) ? (qtr[qks[qi - 1]] || 0) : null;
     var delta = '';
     if (isCur) delta = '<span style="font-size:10px;color:#5f5e5a;">In progress</span>';
-    else if (part) delta = '<span style="font-size:10px;color:#5f5e5a;">log starts ' + esc(startTxt.replace(/,?\s*\d{4}$/, '')) + '</span>';
+    else if (part) delta = '<span style="font-size:10px;color:#5f5e5a;">' + esc(fromTxt) + '</span>';
     else if (!v) delta = '<span style="font-size:10px;color:#5f5e5a;">none received</span>';
     else if (prev != null && prev > 0) {
       var p = (v - prev) / prev * 100;
@@ -15296,7 +15305,7 @@ function matReceivedHTML(m, idx, unit) {
         + (Math.round(p) === 0 ? '→ 0%' : (p > 0 ? '↑ ' : '↓ ') + Math.abs(p).toFixed(0) + '%') + '</span>';
     } else if (prev === 0 && v > 0) delta = '<span style="font-size:10px;color:#5f5e5a;">none the quarter before</span>';
     var bw = v > 0 ? Math.max(1, Math.round(v / maxQ * 88)) : 0;
-    var n = rows.filter(function(x){ return getQuarterKey(x.date) === qk; }).length;
+    var n = qtrN[qk] || 0;
     return '<tr>'
       + '<td style="' + tdB + rBg + 'padding-left:14px;color:' + (isCur ? '#378ADD' : '#888780') + ';font-weight:' + (isCur ? '500' : '400') + ';">'
         + (isCur ? '<span style="display:inline-block;width:6px;height:6px;border-radius:50%;background:#378ADD;margin-right:5px;vertical-align:middle;"></span>' : '')
@@ -15323,7 +15332,7 @@ function matReceivedHTML(m, idx, unit) {
       + (m.isGroup ? 'Counts every Part # in this group. ' : '') + 'Click a month to see its receipts.</div>'
     + otherNote
     + '</div>';
-  return head + chart + table;
+  return head + chart + (keys.length ? table : otherNote);
 }
 // One month's receipts, under the chart. Toggles like the Usage drill.
 function matRecDrill(idx, mk) {
