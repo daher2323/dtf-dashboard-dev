@@ -5178,8 +5178,9 @@ function fetchOpenPOsIfNeeded(force) {
     if (!parsed) {
       if (!_openPOsStuckSince) _openPOsStuckSince = Date.now();
       if (_onReadiness()) _rdyRefreshResults();
+      else if (_onMatOpenPOs()) _matPanelRepaint();
       clearTimeout(_openPOsRetryT);
-      _openPOsRetryT = setTimeout(function(){ if (_onReadiness()) fetchOpenPOsIfNeeded(true); }, OPEN_PO_RETRY_MS);
+      _openPOsRetryT = setTimeout(function(){ if (_onReadiness() || _onMatOpenPOs()) fetchOpenPOsIfNeeded(true); }, OPEN_PO_RETRY_MS);
       return;
     }
     _openPOsStuckSince = 0;
@@ -5187,6 +5188,7 @@ function fetchOpenPOsIfNeeded(force) {
     _openPOsAt = _openPOsDataTs = Date.now();
     try { localStorage.setItem(OPEN_PO_CACHE_KEY, JSON.stringify({ byPart: parsed.byPart, byName: parsed.byName, ts: _openPOsDataTs })); } catch (e) {}
     if (_onReadiness()) render();
+    else if (_onMatOpenPOs()) _matPanelRepaint();
   }).catch(function(e){
     _openPOsFetching = false;
     console.warn('Open PO refresh failed: ' + (e && e.message ? e.message : e));
@@ -5288,7 +5290,11 @@ function fetchReceivingIfNeeded(force) {
     console.warn('Receiving refresh failed: ' + (e && e.message ? e.message : e));
   });
 }
-// Only the open panel shows receiving, so only it is redrawn.
+// Only the open panel shows receiving (or open POs), so only it is redrawn.
+function _matPanelRepaint() { _recRepaint(); }
+function _onMatOpenPOs() {
+  return mainSection === 'procurement' && procView === 'materials' && !!window._selectedMaterial && matInlineTab === 'openpos';
+}
 function _recRepaint() {
   if (!(mainSection === 'procurement' && procView === 'materials') || !window._selectedMaterial) return;
   var list = window._matList || [];
@@ -15380,12 +15386,90 @@ function matRecDrill(idx, mk) {
     + '</div>';
 }
 
+// ── Open POs tab: the purchasing sheet's open lines for this material ──────
+// Same feed and rules as RMO Readiness (openPOsByPart, parseOpenPOs): only unticked
+// lines; partial deliveries noted on the sheet already subtracted; a line with no PO #
+// is a request, listed but never counted as on order; a line in the receiving block is
+// tagged and carries no order date. A grouped material collects every part in its
+// roster (m.stockParts), and PO lines with no Part # are found by the material's name.
+// The figure Readiness does not have is Available after open POs: Available (on hand
+// less committed) plus what is on order, i.e. whether the POs close the gap.
+function _matOpenPOs(m) {
+  var want = matUnit(m.name) === 'softgels' ? 'sg' : 'kg';
+  var lines = [], placed = 0, req = 0, nPo = {};
+  (m.stockParts || m.partNums || []).forEach(function(p){
+    ((openPOsByPart[p] || {}).lines || []).forEach(function(l){ lines.push({ l: l, part: p }); });
+  });
+  ((openPOsByName[String(m.name || '').toLowerCase().replace(/\s+/g, ' ')] || {}).lines || []).forEach(function(l){ lines.push({ l: l, part: '' }); });
+  lines.forEach(function(x){
+    var l = x.l;
+    x.counts = l.qty != null && (!l.unit || l.unit === want);
+    if (!x.counts) return;
+    if (l.placed) { placed += l.qty; nPo[l.po] = 1; } else req += l.qty;
+  });
+  // In receiving first (it is here), then placed POs oldest first, then requests.
+  var rank = function(x){ return x.l.receiving ? 0 : (x.l.placed ? 1 : 2); };
+  var when = function(x){ var d = Date.parse(x.l.ordered || ''); return isNaN(d) ? 0 : d; };
+  lines.sort(function(a, b){ return rank(a) - rank(b) || when(a) - when(b); });
+  return { lines: lines, placed: placed, req: req, poCount: Object.keys(nPo).length };
+}
+function matOpenPOsHTML(m, unit) {
+  var msg = function(t){ return '<div style="font-size:12px;color:#888780;font-family:system-ui;padding:10px 0 4px;">' + t + '</div>'; };
+  if (!openPOsLoaded) { fetchOpenPOsIfNeeded(); return msg(esc(_openPOsStatusTxt())); }
+  var st = _openPOsStatusTxt();
+  var stale = st ? '<div style="font-size:10px;color:#5f5e5a;font-family:system-ui;margin-top:6px;">' + esc(st) + '</div>' : '';
+  var o = _matOpenPOs(m);
+  if (!o.lines.length) return msg('No open lines for this material on the purchasing sheet.') + stale;
+  var q = function(v){ return fmtStockQty(v) + ' ' + esc(unit); };
+  var aft = m.afterDemand, after = aft == null ? null : aft + o.placed;
+  var head = '<div style="font-size:12px;color:#888780;font-family:system-ui;margin-bottom:10px;line-height:1.6;">'
+    + (o.placed > 0
+        ? '<span style="color:#e8e6e0;font-weight:500;">' + q(o.placed) + '</span> on order across ' + o.poCount + ' PO' + (o.poCount === 1 ? '' : 's')
+        : 'Nothing on a placed PO')
+    + (o.req > 0 ? ' · <span style="color:#F09595;">' + q(o.req) + '</span> requested with no PO # yet (not counted)' : '')
+    + (after != null
+        ? '<br>Available after open POs: <span title="Available (on hand less committed) plus what is on placed POs. Requests with no PO # are not counted." style="cursor:help;font-weight:500;color:' + (after < 0 ? '#F09595' : '#9FE1CB') + ';">'
+            + (after > 0 ? '+' : '') + q(after) + '</span>'
+            + ' <span style="color:#5f5e5a;">(' + (aft > 0 ? '+' : '') + q(aft) + ' available + ' + q(o.placed) + ' on order)</span>'
+        : '')
+    + '</div>';
+  var chip = function(t, tip, bg, col){ return '<span title="' + esc(tip) + '" style="font-size:10px;padding:1px 5px;border-radius:4px;background:' + bg + ';color:' + col + ';cursor:help;white-space:nowrap;">' + t + '</span>'; };
+  var td = 'padding:6px 10px;font-size:11px;border-bottom:0.5px solid #2c2c2a;vertical-align:top;';
+  var th = 'text-align:left;padding:4px 10px;font-size:10px;color:#5f5e5a;font-weight:500;font-family:system-ui;white-space:nowrap;';
+  var body = o.lines.map(function(x){
+    var l = x.l;
+    var status = l.receiving ? chip('in receiving', 'Moved to the receiving block on the purchasing sheet: it has arrived, but is not ticked into inventory yet, so it is not in On hand.', '#085041', '#9FE1CB')
+      : !l.placed ? chip('no PO # yet', 'On the purchasing sheet with no PO #, so it has not been ordered yet. Not counted as on order.', '#3a2323', '#F09595')
+      : !l.confirmed ? chip('unconfirmed', 'The Confirmation box is not ticked: the vendor has not confirmed this PO.', '#2c2c2a', '#c2c0b6')
+      : chip('confirmed', 'The vendor has confirmed this PO.', '#1a2a3a', '#85B7EB');
+    var qty = l.qty == null ? esc(l.qtyRaw || '—') : (x.counts ? q(l.qty) : esc(l.qtyRaw || ''));
+    return '<tr>'
+      + '<td style="' + td + 'white-space:nowrap;">' + status + '</td>'
+      + '<td style="' + td + 'white-space:nowrap;color:#e8e6e0;font-weight:500;">' + (l.placed ? esc(l.po) : '<span style="color:#5f5e5a;">—</span>') + '</td>'
+      + (m.isGroup ? '<td style="' + td + 'white-space:nowrap;color:#888780;">' + (x.part ? esc(x.part) : '<span title="No Part # on the purchasing sheet; matched by name." style="cursor:help;">by name</span>') + '</td>' : '')
+      + '<td style="' + td + 'white-space:nowrap;text-align:right;font-variant-numeric:tabular-nums;color:' + (x.counts ? '#e8e6e0' : '#888780') + ';">' + qty
+        + (l.received > 0 && x.counts ? '<div style="font-size:10px;color:#888780;">' + q(l.received) + ' already in</div>' : '')
+        + (!x.counts && l.qty != null ? '<div title="Ordered in a unit this material is not counted in, so it is shown but not added up." style="font-size:10px;color:#5f5e5a;cursor:help;">not counted</div>' : '') + '</td>'
+      + '<td style="' + td + 'white-space:nowrap;color:#888780;">' + (l.placed && l.ordered ? esc(l.ordered.replace(/,?\s*\d{4}$/, '')) : '') + '</td>'
+      + '<td style="' + td + 'white-space:nowrap;color:#c2c0b6;">' + esc(l.vendor || '—') + '</td>'
+      + '<td style="' + td + 'white-space:normal;min-width:180px;color:#FAC775;line-height:1.4;">' + (l.eta ? _rdyNoteHTML(l.eta) : '') + '</td>'
+      + '</tr>';
+  }).join('');
+  return head
+    + '<div class="pnl-sub-scroll" style="overflow-x:auto;"><table class="pnl-sub-table" style="width:100%;border-collapse:collapse;"><thead><tr style="border-bottom:0.5px solid #2c2c2a;">'
+      + '<th style="' + th + '">Status</th><th style="' + th + '">PO #</th>' + (m.isGroup ? '<th style="' + th + '">Part #</th>' : '')
+      + '<th style="' + th + 'text-align:right;">Still to come</th><th style="' + th + '">Ordered</th><th style="' + th + '">Vendor</th><th style="' + th + '">Notes</th>'
+    + '</tr></thead><tbody>' + body + '</tbody></table></div>'
+    + '<div style="font-size:10px;color:#5f5e5a;font-family:system-ui;margin-top:6px;line-height:1.5;">From the purchasing sheet\u2019s open lines (received box unticked), the same source as RMO Readiness. Partial deliveries noted on a line are already taken off.</div>'
+    + stale;
+}
+
 // Which tab this material is showing. Parts only exists for grouped SKUs, so a
 // remembered 'parts' must fall back rather than render an empty panel.
 function _matTab(m) {
   var t = matInlineTab;
   if (t === 'parts' && !(m && m.isGroup)) return 'usage';
-  return (t === 'usage' || t === 'received' || t === 'customers' || t === 'committed' || t === 'parts' || t === 'lots') ? t : 'usage';
+  return (t === 'usage' || t === 'received' || t === 'openpos' || t === 'customers' || t === 'committed' || t === 'parts' || t === 'lots') ? t : 'usage';
 }
 function setMatInlineTab(v) {
   matInlineTab = v;
@@ -16027,6 +16111,7 @@ function matInlineTabBar(m, idx) {
   var tabs = [
     { id:'usage',     label:'Usage' },
     { id:'received',  label:'Received',  count: _matReceivedCount(m), showZero: receivingLoaded },
+    { id:'openpos',   label:'Open POs',  count: openPOsLoaded ? _matOpenPOs(m).lines.length : 0, showZero: openPOsLoaded },
     { id:'customers', label:'Customers', count: custN },
     { id:'committed', label:'Committed', count: _matCommittedLines(m).length, showZero: demandLoaded },
     { id:'parts',     label:'Parts',     count: partN, only: !!m.isGroup },
@@ -16229,6 +16314,7 @@ function renderMatInline(m, idx) {
             + summaryHTML
           : '')
       + (_matTab(m) === 'received' ? matReceivedHTML(m, idx, unit) : '')
+      + (_matTab(m) === 'openpos' ? matOpenPOsHTML(m, unit) : '')
       + (_matTab(m) === 'customers' ? summaryHTML : '')
       + (_matTab(m) === 'committed' ? matCommittedHTML(m, unit) : '')
       + (_matTab(m) === 'parts' ? breakdownHTML : '')
