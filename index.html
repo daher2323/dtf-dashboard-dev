@@ -5192,6 +5192,133 @@ function fetchOpenPOsIfNeeded(force) {
     console.warn('Open PO refresh failed: ' + (e && e.message ? e.message : e));
   });
 }
+
+// ── Receiving log (the Received tab on an expanded material) ───────────────
+// The receiving sheet's Receiving_All tab, pulled into Materials_Dashboard_View by a
+// QUERY(IMPORTRANGE) that keeps 2025 onward and leaves the Cost column out (a
+// published tab is public). One row per lot received: Date, P.O#, DTF Lot #, DTF
+// Part #, Status, Ingredient Name, Supplier/MFG, Shipment Specs1, Qty, Kg / Pcs, CoA
+// Present, Invoice Processed, Carrier. Columns are read by header name.
+//
+// `Qty` is the receipt's total, not a box count, on raw materials: CLA softgels read
+// 325,000 here and 325,000 in the inventory sheet's Original Qty Received. The unit
+// cell is free text ('kg', 'Kg', ' kg', 'pcs', 'Box', 'Pallet'), so it is normalised,
+// and a receipt counts toward a material only in the material's own unit (kg, or pcs
+// for softgels). Anything else is reported under the chart, never converted.
+var CSV_RECEIVING = 'https://docs.google.com/spreadsheets/d/e/2PACX-1vR0qIxGwCZPR0M4t9Q_XGMDSd5eFi1a46beypexJEcUMNZE5Sz5bLzZ7LqZqL7T5_REKjoqrOLyNN7f/pub?gid=2063113790&single=true&output=csv';
+var receivingByPart = {};      // DTF Part # -> [receipt], oldest first
+var receivingLoaded = false;
+var receivingStart = null;     // earliest receipt date in the feed: months before it are not "zero received"
+var _receivingCount = 0;
+var _receivingFetching = false;
+var _receivingFailed = false;
+var _receivingAt = 0;
+
+function _recDate(s) {
+  var m = /^(\d{1,2})\/(\d{1,2})\/(\d{4})/.exec((s || '').trim());
+  if (!m) return null;
+  var y = +m[3], mo = +m[1] - 1, d = +m[2];
+  if (y < 2020 || y > 2035) return null;
+  var dt = new Date(y, mo, d);
+  return (dt.getMonth() === mo && dt.getDate() === d) ? dt : null;
+}
+function _recUnit(raw) {
+  var u = (raw || '').trim().toLowerCase();
+  if (u === 'kg' || u === 'kgs') return 'kg';
+  if (u === 'pc' || u === 'pcs') return 'pcs';
+  return u;
+}
+function parseReceiving(text) {
+  var out = [];
+  if (!text) return out;
+  try {
+    parseCSVMultiline(text).forEach(function(r){
+      var dt = _recDate(r['Date']);
+      var part = (r['DTF Part #'] || '').trim();
+      var t = (r['DTF Lot #'] || '').trim();
+      // #REF!/#N/A part cells are broken formulas on the source sheet: no part, no material.
+      if (!dt || !t || !/^\d{2}-\d{3,4}$/.test(part)) return;
+      var qs = (r['Qty'] || '').replace(/,/g, '').trim();
+      out.push({
+        date: dt, t: t, part: part,
+        po: (r['P.O#'] || '').trim(),
+        status: (r['Status'] || '').trim(),
+        name: (r['Ingredient Name'] || '').trim(),
+        supplier: (r['Supplier/MFG'] || '').trim(),
+        specs: (r['Shipment Specs1'] || '').replace(/\s+/g, ' ').trim(),
+        qty: /^\d*\.?\d+$/.test(qs) ? parseFloat(qs) : null,
+        unit: _recUnit(r['Kg / Pcs']),
+        unitRaw: (r['Kg / Pcs'] || '').trim(),
+        coa: /^yes$/i.test((r['CoA Present'] || '').trim()),
+        invoice: (r['Invoice Processed'] || '').trim().toUpperCase(),
+        carrier: (r['Carrier'] || '').trim()
+      });
+    });
+  } catch (e) { console.warn('parseReceiving: ' + e.message); }
+  return out;
+}
+function fetchReceivingIfNeeded(force) {
+  if (!CSV_RECEIVING || _receivingFetching) return;
+  if (receivingLoaded && !force && Date.now() - _receivingAt < STOCK_CACHE_TTL) return;
+  _receivingFetching = true;
+  fetchWithTimeout(bustUrl(CSV_RECEIVING, !!force), NO_CACHE).then(function(r){
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    return r.text();
+  }).then(function(t){
+    _receivingFetching = false;
+    var rows = (!t || /^\s*(loading|<!)/i.test(t)) ? [] : parseReceiving(t);
+    // Same stale-snapshot guard as the other feeds: a receiving log only grows, so a
+    // much shorter file is a bad publish, not deleted history.
+    if (!rows.length || (receivingLoaded && rows.length < _receivingCount * 0.8)) {
+      if (!receivingLoaded) { _receivingFailed = true; _recRepaint(); }
+      return;
+    }
+    var by = {}, start = null;
+    rows.forEach(function(x){
+      (by[x.part] = by[x.part] || []).push(x);
+      if (!start || x.date < start) start = x.date;
+    });
+    Object.keys(by).forEach(function(p){ by[p].sort(function(a, b){ return a.date - b.date; }); });
+    receivingByPart = by; receivingStart = start; _receivingCount = rows.length;
+    receivingLoaded = true; _receivingFailed = false; _receivingAt = Date.now();
+    _recRepaint();
+  }).catch(function(e){
+    _receivingFetching = false;
+    if (!receivingLoaded) { _receivingFailed = true; _recRepaint(); }
+    console.warn('Receiving refresh failed: ' + (e && e.message ? e.message : e));
+  });
+}
+// Only the open panel shows receiving, so only it is redrawn.
+function _recRepaint() {
+  if (!(mainSection === 'procurement' && procView === 'materials') || !window._selectedMaterial) return;
+  var list = window._matList || [];
+  for (var i = 0; i < list.length; i++) if (list[i].name === window._selectedMaterial) { renderMatInline(list[i], i); return; }
+}
+// This material's receipts, split into the ones in its own unit (counted) and the rest.
+function _matReceived(m) {
+  var want = matUnit(m.name) === 'softgels' ? 'pcs' : 'kg';
+  var parts = m.stockParts || m.partNums || [], rows = [], other = [];
+  parts.forEach(function(p){
+    (receivingByPart[p] || []).forEach(function(x){
+      if (x.unit === want && x.qty != null) rows.push(x); else other.push(x);
+    });
+  });
+  rows.sort(function(a, b){ return a.date - b.date; });
+  return { rows: rows, other: other };
+}
+function _recMonthKey(d) { return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0'); }
+// The window's months that the log actually covers.
+function _recMonthKeys(monthKeys) {
+  if (!receivingStart) return [];
+  var first = _recMonthKey(receivingStart);
+  return (monthKeys || []).filter(function(k){ return k >= first; });
+}
+function _matReceivedCount(m) {
+  if (!receivingLoaded) return 0;
+  var keys = _recMonthKeys(window._matMonthKeys), set = {};
+  keys.forEach(function(k){ set[k] = 1; });
+  return _matReceived(m).rows.filter(function(x){ return set[_recMonthKey(x.date)]; }).length;
+}
 // The line under the verdict saying where the PO column stands, or '' when it is current.
 function _openPOsStatusTxt() {
   if (!CSV_OPEN_POS) return 'The open PO sheet is not connected yet, so short ingredients are not checked against POs.';
@@ -5874,6 +6001,7 @@ function refreshStockFeeds() {
     fetchInventoryIfNeeded(true);
     fetchDemandIfNeeded(true);
     fetchOpenPOsIfNeeded(true);
+    fetchReceivingIfNeeded(true);
   }
 }
 
@@ -15094,12 +15222,161 @@ function matCommittedHTML(m, unit) {
     + '<div style="font-size:10px;color:#5f5e5a;font-family:system-ui;margin-top:6px;line-height:1.5;">From the RMO demand sheet: each product\u2019s unit count and name as written there, and how much of this material it needs.</div>'
     + '</div>';
 }
+// ── Received tab: the Usage tab's layout, fed by the receiving log ──────────
+// Same months as the Usage chart (the Materials window), clipped to the months the
+// log covers: a month before the log starts is "no data", not "nothing received",
+// and drawing it as an empty bar would say the latter. Quarter changes are grey, not
+// red/green: receiving less than last quarter is neither good nor bad on its own.
+function matReceivedHTML(m, idx, unit) {
+  var msg = function(t){ return '<div style="font-size:12px;color:#888780;font-family:system-ui;padding:10px 0 4px;">' + t + '</div>'; };
+  if (!receivingLoaded) {
+    fetchReceivingIfNeeded();
+    return msg(_receivingFailed ? 'The receiving log could not be loaded. It will be retried on the next refresh.' : 'Loading the receiving log…');
+  }
+  var rec = _matReceived(m), rows = rec.rows;
+  var startTxt = receivingStart.toLocaleDateString('en-US', { month:'short', day:'numeric', year:'numeric' });
+  var otherNote = rec.other.length
+    ? '<div style="font-size:10px;color:#5f5e5a;font-family:system-ui;margin-top:6px;line-height:1.5;">'
+        + rec.other.length + ' receipt' + (rec.other.length === 1 ? '' : 's') + ' of this part logged in another unit ('
+        + esc(rec.other.map(function(x){ return x.unitRaw || 'blank'; }).filter(function(u, i, a){ return a.indexOf(u) === i; }).join(', '))
+        + ') or with no quantity ' + (rec.other.length === 1 ? 'is' : 'are') + ' not counted here.</div>'
+    : '';
+  if (!rows.length) return msg('No receipts of this material in the receiving log since ' + startTxt + '.') + otherNote;
+
+  var keys = _recMonthKeys(window._matMonthKeys), labels = [];
+  var allKeys = window._matMonthKeys || [], allLabels = window._matMonthLabels || [];
+  keys.forEach(function(k){ labels.push(allLabels[allKeys.indexOf(k)]); });
+  var inWin = {}, byMonth = {};
+  keys.forEach(function(k){ inWin[k] = 1; byMonth[k] = 0; });
+  var winRows = rows.filter(function(x){ return inWin[_recMonthKey(x.date)]; });
+  winRows.forEach(function(x){ byMonth[_recMonthKey(x.date)] += x.qty; });
+  var winTot = winRows.reduce(function(s, x){ return s + x.qty; }, 0);
+  var sups = {};
+  winRows.forEach(function(x){ if (x.supplier) sups[x.supplier] = 1; });
+  var last = rows[rows.length - 1];
+  var clipped = allKeys.length && keys.length < allKeys.length;
+
+  var head = '<div style="font-size:12px;color:#888780;font-family:system-ui;margin-bottom:8px;line-height:1.5;">'
+    + (keys.length
+        ? '<span style="color:#e8e6e0;font-weight:500;">' + fmtUsageQty(winTot) + ' ' + esc(unit) + '</span> received across '
+          + winRows.length + ' receipt' + (winRows.length === 1 ? '' : 's')
+          + (Object.keys(sups).length ? ' from ' + Object.keys(sups).length + ' supplier' + (Object.keys(sups).length === 1 ? '' : 's') : '')
+          + (clipped ? ' since ' + new Date(+keys[0].split('-')[0], +keys[0].split('-')[1] - 1, 1).toLocaleDateString('en-US', { month:'short', year:'numeric' }) : ' in this window')
+        : 'Nothing in this window is covered by the receiving log')
+    + ' · last received ' + last.date.toLocaleDateString('en-US', { month:'short', day:'numeric', year:'numeric' })
+      + ' (' + esc(last.t) + (last.supplier ? ', ' + esc(last.supplier) : '') + ')'
+    + '</div>';
+
+  var chart = keys.length
+    ? '<div class="mat-usage-chart" style="position:relative;height:160px;"><canvas id="mat-rec-chart-' + idx + '" role="img" aria-label="Monthly ' + esc(unit) + ' received for ' + esc(m.name) + '">Received.</canvas></div>'
+      + '<div id="mat-rec-drill-' + idx + '"></div>'
+    : '';
+
+  // Quarters: the whole log, not just the window, like the Usage tab's quarter table.
+  var curQk = getQuarterKey(new Date()), qtr = {};
+  rows.forEach(function(x){ var q = getQuarterKey(x.date); qtr[q] = (qtr[q] || 0) + x.qty; });
+  var startQk = getQuarterKey(receivingStart), qks = [];
+  var dq = new Date(receivingStart.getFullYear(), Math.floor(receivingStart.getMonth() / 3) * 3, 1);
+  // A log that opens more than two weeks into its first quarter has a part-quarter there.
+  var firstPartial = (receivingStart - dq) > 14 * 86400000;
+  while (getQuarterKey(dq) <= curQk) { qks.push(getQuarterKey(dq)); dq.setMonth(dq.getMonth() + 3); }
+  var maxQ = Math.max.apply(null, qks.map(function(q){ return qtr[q] || 0; })) || 1;
+  var tdB = 'padding:6px 10px;border-bottom:0.5px solid #2c2c2a;white-space:nowrap;font-size:12px;';
+  var qRows = qks.map(function(qk, qi){
+    var v = qtr[qk] || 0, isCur = qk === curQk, rBg = isCur ? 'background:#1a2030;' : '';
+    var part = isCur || (qk === startQk && firstPartial);
+    var prev = qi > 0 && !(qks[qi - 1] === startQk && firstPartial) ? (qtr[qks[qi - 1]] || 0) : null;
+    var delta = '';
+    if (isCur) delta = '<span style="font-size:10px;color:#5f5e5a;">In progress</span>';
+    else if (part) delta = '<span style="font-size:10px;color:#5f5e5a;">log starts ' + esc(startTxt.replace(/,?\s*\d{4}$/, '')) + '</span>';
+    else if (!v) delta = '<span style="font-size:10px;color:#5f5e5a;">none received</span>';
+    else if (prev != null && prev > 0) {
+      var p = (v - prev) / prev * 100;
+      delta = '<span style="display:inline-block;padding:1px 5px;border-radius:4px;font-size:10px;font-weight:500;background:#2c2c2a;color:#c2c0b6;">'
+        + (Math.round(p) === 0 ? '→ 0%' : (p > 0 ? '↑ ' : '↓ ') + Math.abs(p).toFixed(0) + '%') + '</span>';
+    } else if (prev === 0 && v > 0) delta = '<span style="font-size:10px;color:#5f5e5a;">none the quarter before</span>';
+    var bw = v > 0 ? Math.max(1, Math.round(v / maxQ * 88)) : 0;
+    var n = rows.filter(function(x){ return getQuarterKey(x.date) === qk; }).length;
+    return '<tr>'
+      + '<td style="' + tdB + rBg + 'padding-left:14px;color:' + (isCur ? '#378ADD' : '#888780') + ';font-weight:' + (isCur ? '500' : '400') + ';">'
+        + (isCur ? '<span style="display:inline-block;width:6px;height:6px;border-radius:50%;background:#378ADD;margin-right:5px;vertical-align:middle;"></span>' : '')
+        + quarterLabel(qk) + (part ? ' <span style="font-size:10px;color:#5f5e5a;font-weight:400;">partial</span>' : '')
+      + '</td>'
+      + '<td style="' + tdB + rBg + 'text-align:right;color:#e8e6e0;">' + (v > 0 ? fmtUsageQty(v) + ' ' + esc(unit) : '—') + '</td>'
+      + '<td style="' + tdB + rBg + 'text-align:right;color:#888780;">' + (n || '—') + '</td>'
+      + '<td style="' + tdB + rBg + 'text-align:right;">' + delta + '</td>'
+      + '<td class="pnl-bar-only" style="' + tdB + rBg + 'padding-right:14px;width:120px;">'
+        + '<div style="height:4px;background:#2c2c2a;border-radius:2px;overflow:hidden;"><div style="height:100%;width:' + bw + '%;background:' + (isCur ? '#378ADD' : '#4A6580') + ';border-radius:2px;"></div></div>'
+      + '</td></tr>';
+  }).join('');
+  var th = 'padding:4px 10px;font-size:10px;color:#5f5e5a;font-weight:500;font-family:system-ui;white-space:nowrap;';
+  var table = '<div style="margin-top:14px;border-top:0.5px solid #2c2c2a;padding-top:10px;">'
+    + '<div class="pnl-sub-scroll" style="overflow-x:auto;"><table class="pnl-sub-table" style="width:100%;border-collapse:collapse;">'
+    + '<thead><tr style="border-bottom:0.5px solid #2c2c2a;">'
+      + '<th style="text-align:left;' + th + 'padding-left:14px;">Quarter</th>'
+      + '<th style="text-align:right;' + th + '">Received ' + esc(unit) + '</th>'
+      + '<th style="text-align:right;' + th + '">Receipts</th>'
+      + '<th style="text-align:right;' + th + '">vs prev</th>'
+      + '<th class="pnl-bar-only" style="' + th + 'padding-left:14px;">Volume</th>'
+    + '</tr></thead><tbody>' + qRows + '</tbody></table></div>'
+    + '<div style="font-size:10px;color:#5f5e5a;font-family:system-ui;margin-top:6px;line-height:1.5;">From the receiving log, which starts ' + esc(startTxt) + '. '
+      + (m.isGroup ? 'Counts every Part # in this group. ' : '') + 'Click a month to see its receipts.</div>'
+    + otherNote
+    + '</div>';
+  return head + chart + table;
+}
+// One month's receipts, under the chart. Toggles like the Usage drill.
+function matRecDrill(idx, mk) {
+  var el = document.getElementById('mat-rec-drill-' + idx), list = window._matList || [], m = list[idx];
+  if (!el || !m) return;
+  var open = window._matRecDrill && window._matRecDrill.name === m.name && window._matRecDrill.mk === mk;
+  window._matRecDrill = open ? null : { name: m.name, mk: mk };
+  var chart = window['matRecChart_' + idx], keys = _recMonthKeys(window._matMonthKeys);
+  if (chart) {
+    chart.data.datasets[0].backgroundColor = keys.map(function(k){ return !open && k === mk ? '#378ADD' : '#1a3a5c'; });
+    chart.update();
+  }
+  if (open) { el.innerHTML = ''; return; }
+  var unit = matUnit(m.name);
+  var rows = _matReceived(m).rows.filter(function(x){ return _recMonthKey(x.date) === mk; });
+  var chip = function(t, tip, bg, col){ return ' <span title="' + esc(tip) + '" style="font-size:10px;padding:1px 5px;border-radius:4px;background:' + bg + ';color:' + col + ';cursor:help;white-space:nowrap;">' + t + '</span>'; };
+  var td = 'padding:5px 10px;font-size:11px;border-bottom:0.5px solid #2c2c2a;white-space:nowrap;';
+  var th = 'text-align:left;padding:4px 10px;font-size:10px;color:#5f5e5a;font-weight:500;font-family:system-ui;white-space:nowrap;';
+  var body = rows.map(function(x){
+    var flags = (/hold/i.test(x.status) ? chip('HOLD', 'Status on the receiving log is ' + x.status + '.', '#3a2323', '#F09595') : '')
+      + (!x.coa ? chip('no CoA', 'CoA Present is not marked YES on the receiving log.', '#2c2c2a', '#c2c0b6') : '')
+      + (x.invoice === 'FALSE' ? chip('invoice pending', 'Invoice Processed is not ticked.', '#2c2c2a', '#c2c0b6') : '');
+    return '<tr>'
+      + '<td style="' + td + 'color:#888780;">' + x.date.toLocaleDateString('en-US', { month:'short', day:'numeric' }) + '</td>'
+      + '<td style="' + td + 'color:#e8e6e0;font-weight:500;">' + esc(x.t) + '</td>'
+      + (m.isGroup ? '<td style="' + td + 'color:#888780;">' + esc(x.part) + '</td>' : '')
+      + '<td style="' + td + 'color:#888780;">' + (x.po ? esc(x.po) : '—') + '</td>'
+      + '<td style="' + td + 'color:#c2c0b6;">' + esc(x.supplier || '—') + '</td>'
+      + '<td style="' + td + 'color:#888780;">' + esc(x.specs || '') + '</td>'
+      + '<td style="' + td + 'text-align:right;color:#e8e6e0;font-variant-numeric:tabular-nums;">' + fmtUsageQty(x.qty) + ' ' + esc(unit) + '</td>'
+      + '<td style="' + td + 'color:#888780;">' + esc(x.carrier || '—') + '</td>'
+      + '<td style="' + td + '">' + flags + '</td>'
+      + '</tr>';
+  }).join('');
+  var label = new Date(+mk.split('-')[0], +mk.split('-')[1] - 1, 1).toLocaleDateString('en-US', { month:'long', year:'numeric' });
+  el.innerHTML = '<div style="margin-top:10px;border-top:0.5px solid #2c2c2a;padding-top:10px;">'
+    + '<div style="font-size:10px;font-weight:500;color:#888780;text-transform:uppercase;letter-spacing:.04em;font-family:system-ui;margin-bottom:6px;">Received in ' + esc(label) + ' · ' + rows.length + '</div>'
+    + (rows.length
+      ? '<div class="pnl-sub-scroll" style="overflow-x:auto;"><table class="pnl-sub-table" style="width:100%;border-collapse:collapse;"><thead><tr style="border-bottom:0.5px solid #2c2c2a;">'
+          + '<th style="' + th + '">Date</th><th style="' + th + '">T#</th>' + (m.isGroup ? '<th style="' + th + '">Part #</th>' : '')
+          + '<th style="' + th + '">PO #</th><th style="' + th + '">Supplier</th><th style="' + th + '">Shipment</th>'
+          + '<th style="' + th + 'text-align:right;">Qty</th><th style="' + th + '">Carrier</th><th style="' + th + '"></th>'
+        + '</tr></thead><tbody>' + body + '</tbody></table></div>'
+      : '<div style="font-size:11px;color:#5f5e5a;font-family:system-ui;">Nothing received this month.</div>')
+    + '</div>';
+}
+
 // Which tab this material is showing. Parts only exists for grouped SKUs, so a
 // remembered 'parts' must fall back rather than render an empty panel.
 function _matTab(m) {
   var t = matInlineTab;
   if (t === 'parts' && !(m && m.isGroup)) return 'usage';
-  return (t === 'usage' || t === 'customers' || t === 'committed' || t === 'parts' || t === 'lots') ? t : 'usage';
+  return (t === 'usage' || t === 'received' || t === 'customers' || t === 'committed' || t === 'parts' || t === 'lots') ? t : 'usage';
 }
 function setMatInlineTab(v) {
   matInlineTab = v;
@@ -15740,6 +16017,7 @@ function matInlineTabBar(m, idx) {
       : (matHasFefoReview(m) ? 'A lot here keeps getting picked past while at risk' : 'An expiration value on this material cannot be read'));
   var tabs = [
     { id:'usage',     label:'Usage' },
+    { id:'received',  label:'Received',  count: _matReceivedCount(m), showZero: receivingLoaded },
     { id:'customers', label:'Customers', count: custN },
     { id:'committed', label:'Committed', count: _matCommittedLines(m).length, showZero: demandLoaded },
     { id:'parts',     label:'Parts',     count: partN, only: !!m.isGroup },
@@ -15941,6 +16219,7 @@ function renderMatInline(m, idx) {
             + '<div id="mat-month-drill-'+idx+'" style="margin-top:0;"></div>'
             + summaryHTML
           : '')
+      + (_matTab(m) === 'received' ? matReceivedHTML(m, idx, unit) : '')
       + (_matTab(m) === 'customers' ? summaryHTML : '')
       + (_matTab(m) === 'committed' ? matCommittedHTML(m, unit) : '')
       + (_matTab(m) === 'parts' ? breakdownHTML : '')
@@ -15957,6 +16236,32 @@ function renderMatInline(m, idx) {
     setTimeout(function(){ renderMatMonthDrill(m, idx, ds.mk, ds.label, ds.barIdx); }, 50);
   }
   if (window['matChart_'+idx]) { window['matChart_'+idx].destroy(); window['matChart_'+idx]=null; }
+  if (window['matRecChart_'+idx]) { window['matRecChart_'+idx].destroy(); window['matRecChart_'+idx]=null; }
+  // Received tab: same chart, built only while visible for the same reason as below.
+  var rctx = document.getElementById('mat-rec-chart-'+idx);
+  if (rctx) {
+    var rKeys = _recMonthKeys(monthKeys), rLabels = [], rData = [], rBy = {};
+    _matReceived(m).rows.forEach(function(x){ var k = _recMonthKey(x.date); rBy[k] = (rBy[k] || 0) + x.qty; });
+    rKeys.forEach(function(k){ rLabels.push(monthLabels[monthKeys.indexOf(k)]); rData.push(rBy[k] || 0); });
+    var rOpen = window._matRecDrill && window._matRecDrill.name === m.name ? window._matRecDrill.mk : null;
+    if (rOpen && rKeys.indexOf(rOpen) === -1) rOpen = null;
+    var rSkip = rKeys.length > 12;
+    window['matRecChart_'+idx] = new Chart(rctx, {
+      type:'bar',
+      data:{labels:rLabels,datasets:[{data:rData,backgroundColor:rKeys.map(function(k){ return k === rOpen ? '#378ADD' : '#1a3a5c'; }),borderColor:'#378ADD',borderWidth:1,borderRadius:3}]},
+      options:{responsive:true,maintainAspectRatio:false,layout:{padding:{top:20}},
+        plugins:{legend:{display:false},tooltip:{callbacks:{label:function(c){return fmtUsageQty(c.raw)+' '+unit+' received — click to see receipts';}}}},
+        onClick:function(evt, el){ if (el && el.length) matRecDrill(idx, rKeys[el[0].index]); },
+        onHover:function(event, el){ var t = event.native ? event.native.target : event.target; if (t) t.style.cursor = el.length ? 'pointer' : 'default'; },
+        scales:{
+          x:{ticks:{color:'#5f5e5a',font:{size:10,family:'system-ui'},autoSkip:rSkip,maxRotation:rSkip?45:0},grid:{color:'#1a1a1a'},border:{color:'#2c2c2a'}},
+          y:{ticks:{color:'#5f5e5a',font:{size:10,family:'system-ui'},callback:function(v){return Math.round(v).toLocaleString();}},grid:{color:'#1a1a1a'},border:{color:'#2c2c2a'}}
+        }},
+      plugins:[barValueLabels({id:'topLabels',halo:'#141618',format:fmtUsageQty})]
+    });
+    // A refresh rebuilds the panel; put the open month back.
+    if (rOpen) { window._matRecDrill = null; matRecDrill(idx, rOpen); }
+  }
   // Only exists on the Usage tab. Chart.js measures its canvas at construction, so
   // building it while hidden yields a zero-width chart — hence render-on-visible
   // rather than render-then-hide.
