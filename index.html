@@ -17326,7 +17326,9 @@ function _rdyPoHTML(it) {
     var sub = [];
     if (l.received > 0 && !unitOff) sub.push(_rdyQty(l.received, it.unit) + ' already in');
     if (l.receiving) sub.push('<span title="Moved to the receiving block at the top of the purchasing sheet: it has arrived, but the received box is not ticked yet, so it is not in On hand. Its order date is not recoverable from the sheet once moved." style="font-size:10px;padding:1px 5px;border-radius:4px;background:#085041;color:#9FE1CB;cursor:help;white-space:nowrap;">in receiving</span>');
-    else if (l.ordered) sub.push((l.placed ? 'ordered ' : 'requested ') + esc(l.ordered.replace(/,?\s*\d{4}$/, '')));
+    // A line with no PO # shows no date: the date row above it is not when it was ordered
+    // (it hasn't been), and "requested <date>" read as an order date.
+    else if (l.ordered && l.placed) sub.push('ordered ' + esc(l.ordered.replace(/,?\s*\d{4}$/, '')));
     if (l.vendor) sub.push(esc(l.vendor));
     return '<div style="min-width:170px;">'
       + '<span style="color:#e8e6e0;font-variant-numeric:tabular-nums;white-space:nowrap;">' + q + (l.received > 0 && !unitOff ? ' to come' : '') + '</span>'
