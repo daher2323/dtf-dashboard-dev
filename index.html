@@ -17172,22 +17172,20 @@ function renderMaterialsImpl() {
   // unfolds the names, and each name opens its row.
   var _outLine = '';
   (function(){
-    var hits = [], kg = 0, sg = 0;
+    var hits = [];
     matList.forEach(function(m, i){
       if (!(m.stock == null || m.stock <= 0.01)) return;
       var r = _matReturn(m);
       if (!r) return;
       var u = matUnit(m.name) === 'softgels' ? 'softgels' : 'kg';
-      if (u === 'kg') kg += r.qty; else sg += r.qty;
       hits.push({ m: m, i: i, r: r, u: u });
     });
     if (!hits.length) return;
-    var tot = [kg > 0 ? fmtStockQty(kg) + ' kg' : '', sg > 0 ? fmtStockQty(sg) + ' softgels' : ''].filter(Boolean).join(' + ');
     _outLine = '<div id="mat-out-line" data-anchor style="margin:-4px 0 12px;font-size:11px;color:#888780;font-family:system-ui;">'
       + '<div style="display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;">'
         + '<span style="font-size:10px;font-weight:500;color:#888780;text-transform:uppercase;letter-spacing:.04em;">Out for blends</span>'
         + '<span onclick="toggleMatOut()" title="Pulled for a blend in the last ' + RETURN_WINDOW_DAYS + ' days; the rest should go back into inventory once it is weighed. Estimated from the pick sheet (pulled less needed), so not counted in On hand." style="border-bottom:1px dotted #3d3524;cursor:pointer;">'
-          + '<span style="color:#FAC775;">' + hits.length + ' material' + (hits.length === 1 ? '' : 's') + '</span> read' + (hits.length === 1 ? 's' : '') + ' empty, ~' + tot + ' expected back'
+          + '<span style="color:#FAC775;">' + hits.length + ' material' + (hits.length === 1 ? '' : 's') + '</span> read' + (hits.length === 1 ? 's' : '') + ' empty'
           + (_matOutOpen ? ' \u25b4' : ' \u25be') + '</span>'
       + '</div>'
       + (_matOutOpen
