@@ -2574,6 +2574,7 @@ function fetchMaterialsIfNeeded(force) {
       // focus + caret — otherwise finishing the pick-sheet fetch mid-typing wipes
       // the input. recallQuery is kept live via onRecallInput, so the value survives.
       if (mainSection === 'quality') render();   // recall or blend: run any pending trace
+      else if (_onReadiness()) _rdyRefreshResults();   // drums expected back (pendingReturnsByPart)
     }
   }).catch(function(e){
     _matFetching = false;
@@ -17435,6 +17436,63 @@ function _rdyQty(v, unit) {
   var s = (a > 0 && a < 0.001) ? '<0.001' : v.toLocaleString(undefined, { minimumFractionDigits: 0, maximumFractionDigits: d });
   return s + ' ' + (unit === 'sg' ? 'softgels' : 'kg');
 }
+// ── Drums out on the floor: material expected back after a blend ─────────────
+// Pulling a drum for a blend takes the whole drum out of inventory until the blend is
+// weighed and the rest goes back, so for a day or two a part can read "not in inventory"
+// while most of it is sitting on the blending floor (Alex, 2026-12-03: Dendrobium
+// T37190, 23.5 kg pulled for 2611123, 8.9 kg needed). The pick sheet records both
+// figures: QTY Picked is usually the drum brought out, Qty Needed what the formula uses,
+// so the difference is what should come back, less any waste.
+//
+// It is an estimate, and a rough one, so it is a NOTE and a softer status, never added
+// to On hand or Balance. Measured 2026-12-03 over ~13,800 re-pulls of the same drum:
+// the next pull matched the predicted return within 10% only a third of the time, and
+// ran higher than predicted (54%) far more often than lower (13%), so it errs low.
+// Three rules keep it honest:
+//   - Recent pulls only (RETURN_WINDOW_DAYS). Returns land fast (median 4 days between
+//     pulls of one drum), and ~1,000 drums last pulled more than a week ago still read
+//     empty with a "return" on paper: finished, written off, or picked differently.
+//   - Only a drum whose lot now holds nothing. Once it is back it is in On hand already.
+//   - The drum's LATEST pick decides. One drum pulled for two lots returns after the
+//     second; on a line drawing several drums, the earlier ones are taken as used up and
+//     the line's surplus is charged to the last one, which is how the floor works.
+var RETURN_WINDOW_DAYS = 7;
+var RETURN_MIN_QTY = 0.1;
+function pendingReturnsByPart() {
+  var cutoff = Date.now() - RETURN_WINDOW_DAYS * 86400000, last = {}, rows = [];
+  pickRows.forEach(function(r){
+    var ts = _fefoPickTs(r.date);
+    if (ts != null && ts >= cutoff) rows.push({ r: r, ts: ts });
+  });
+  rows.sort(function(a, b){ return a.ts - b.ts; });
+  rows.forEach(function(x){
+    var r = x.r, n = r.slots.length, tot = 0;
+    r.slots.forEach(function(sl){ tot += sl.qty; });
+    r.slots.forEach(function(sl, k){
+      var back = k === n - 1 ? Math.min(Math.max(tot - r.needed, 0), sl.qty) : 0;
+      last[sl.t] = { t: sl.t, ts: x.ts, back: back, pulled: sl.qty, needed: r.needed, lot: r.orderLot, part: (r.part || '').trim() };
+    });
+  });
+  var out = {};
+  Object.keys(last).forEach(function(t){
+    var d = last[t];
+    if (!(d.back >= RETURN_MIN_QTY) || !d.part) return;
+    var inv = inventoryLotIndex[t];
+    if (inv && inv.qty > 0.01) return;            // already back on the shelf
+    var o = out[d.part] || (out[d.part] = { qty: 0, drums: [] });
+    o.qty += d.back; o.drums.push(d);
+  });
+  return out;
+}
+function _rdyReturnTip(ret, unitTxt) {
+  return ret.drums.map(function(d){
+    return d.t + ': ' + _rdyQtyPlain(d.pulled) + ' ' + unitTxt + ' pulled '
+      + new Date(d.ts).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })
+      + ' for ' + (d.lot || 'an unnamed lot') + ', which needed ' + _rdyQtyPlain(d.needed) + ' ' + unitTxt
+      + ', so about ' + _rdyQtyPlain(d.back) + ' ' + unitTxt + ' should go back';
+  }).join('. ') + '. An estimate from the pick sheet, less any waste: not counted in On hand or Balance until inventory shows it.';
+}
+function _rdyQtyPlain(v) { return (Math.round(v * 100) / 100).toLocaleString('en-US'); }
 function _rdyStock(part) {
   if (!part) return null;
   var rec = inventoryByPart[part];
@@ -17477,6 +17535,10 @@ function _rdyStatus(it) {
   if (!it.part || it.badQty) return 'nocheck';
   if (!inventoryLoaded) return 'loading';
   if (it.balance >= 0) return 'ok';
+  // A return that closes the gap (alone, or with what is on order) softens the verdict.
+  // A PO that covers it outright still reads as the PO.
+  var poIn = CSV_OPEN_POS && openPOsLoaded ? (it.poQty || 0) : 0;
+  if (it.retQty > 0 && poIn < -it.balance && it.retQty + poIn >= -it.balance) return 'ret';
   if (!CSV_OPEN_POS || !openPOsLoaded) return 'short';
   if (!(it.poQty > 0)) return it.reqQty > 0 || (it.po && it.po.lines.length) ? 'req' : 'nopo';
   return it.poQty >= -it.balance ? 'po' : 'partial';
@@ -17494,6 +17556,7 @@ function _rdyPoTotals(it) {
 var _RDY_PILL = {
   ok:      { t: 'Covered',            bg: '#085041', fg: '#9FE1CB', rank: 5 },
   po:      { t: 'Short · PO covers',  bg: '#4a3410', fg: '#FAC775', rank: 2 },
+  ret:     { t: 'Short · return expected', bg: '#4a3410', fg: '#FAC775', rank: 2 },
   partial: { t: 'Short · PO partial', bg: '#633806', fg: '#FAC775', rank: 1 },
   nopo:    { t: 'Short · no open PO', bg: '#791F1F', fg: '#F09595', rank: 0 },
   req:     { t: 'Short · requested, no PO', bg: '#791F1F', fg: '#F09595', rank: 0 },
@@ -17513,7 +17576,7 @@ function _rdyNoCheckWhy(it) {
 
 // One item per Part # (or per name, for a part-less line) across the given blocks.
 function _rdyItems(blocks) {
-  var map = {}, order = [], all = _rdyAllNeedByPart();
+  var map = {}, order = [], all = _rdyAllNeedByPart(), rets = pendingReturnsByPart();
   blocks.forEach(function(bk){
     bk.lines.forEach(function(ln){
       var key = ln.part || ('~' + ln.name.toLowerCase());
@@ -17535,6 +17598,8 @@ function _rdyItems(blocks) {
     it.group = it.part ? _rdyGroupOther(it.part) : null;
     it.po = (it.part ? openPOsByPart[it.part] : openPOsByName[it.name.toLowerCase().replace(/\s+/g, ' ')]) || null;
     _rdyPoTotals(it);
+    it.ret = it.part && inventoryLoaded ? (rets[it.part] || null) : null;
+    it.retQty = it.ret ? it.ret.qty : 0;
     it.status = _rdyStatus(it);
   });
   order.sort(function(a, b){
@@ -17707,16 +17772,23 @@ function _rdyBalanceHTML(it) {
     : '';
   return '<span style="color:' + c + ';font-weight:500;font-variant-numeric:tabular-nums;">' + s + '</span>' + sub;
 }
+function _rdyReturnHTML(it) {
+  if (!it.ret) return '';
+  var u = it.unit === 'sg' ? 'softgels' : 'kg';
+  return '<div title="' + esc(_rdyReturnTip(it.ret, u)) + '" style="font-size:10px;color:#FAC775;cursor:help;white-space:nowrap;">~'
+    + _rdyQty(it.ret.qty, it.unit) + ' expected back · '
+    + esc(it.ret.drums.map(function(d){ return d.t; }).join(', ')) + '</div>';
+}
 function _rdyOnHandHTML(it) {
   if (!it.part) return '<span style="color:#5f5e5a;">—</span>';
   if (!inventoryLoaded) return '<span style="color:#5f5e5a;">…</span>';
   var main = it.notInInv
-    ? '<span title="This Part # has no row in the inventory sheet." style="color:#888780;cursor:help;">not in inventory</span>'
+    ? '<span title="' + (it.ret ? 'No lot of this part is in inventory right now: a drum is out on the floor for a blend (see below).' : 'This Part # has no row in the inventory sheet.') + '" style="color:#888780;cursor:help;">not in inventory</span>'
     : _rdyQtyCell(it.onHand, it.unit);
   var g = it.group
     ? '<div title="Other part #s in the ' + esc(it.group.group) + ' group hold stock. Not counted here, since the RMO sheet names this part." style="font-size:10px;color:#888780;cursor:help;white-space:nowrap;">+' + _rdyQty(it.group.qty, it.unit) + ' on other ' + esc(it.group.group.replace(/^.*\((.*)\)$/, '$1')) + ' parts</div>'
     : '';
-  return main + g;
+  return main + _rdyReturnHTML(it) + g;
 }
 function _rdyPoHTML(it) {
   if (!CSV_OPEN_POS) return '<span style="color:#5f5e5a;">—</span>';
@@ -17925,9 +17997,9 @@ function _rdyResultsHTML() {
     return '<div style="padding:28px;text-align:center;color:#5f5e5a;font-size:12px;font-style:italic;font-family:system-ui;background:#141618;border:0.5px solid #2c2c2a;border-radius:10px;">Search for products above and tick them to see the ingredients they need.</div>';
   }
   var items = _rdyItems(sel);
-  var n = { ok: 0, short: 0, po: 0, partial: 0, nopo: 0, req: 0, nocheck: 0, loading: 0 };
+  var n = { ok: 0, short: 0, po: 0, ret: 0, partial: 0, nopo: 0, req: 0, nocheck: 0, loading: 0 };
   items.forEach(function(it){ n[it.status]++; });
-  var shortAll = n.short + n.po + n.partial + n.nopo + n.req;
+  var shortAll = n.short + n.po + n.ret + n.partial + n.nopo + n.req;
   var checkable = items.length - n.nocheck;
 
   var verdict, vc;
@@ -17944,6 +18016,7 @@ function _rdyResultsHTML() {
     if (n.req) bits.push(n.req + ' requested but not yet ordered');
     if (n.partial) bits.push(n.partial + ' with a PO short of the gap');
     if (n.po) bits.push(n.po + ' covered by an open PO');
+    if (n.ret) bits.push(n.ret + ' covered once a drum pulled for a blend goes back');
     verdict = shortAll + ' of ' + checkable + ' ingredient' + (checkable === 1 ? '' : 's') + ' short' + (bits.length ? ': ' + bits.join(', ') : '') + '.';
     vc = (n.nopo || n.req || n.short || n.partial) ? '#F09595' : '#FAC775';
   }
@@ -18006,12 +18079,12 @@ function _rdyResultsHTML() {
     +   toggle
     + '</div>'
     + body
-    + '<div style="font-size:10px;color:#5f5e5a;font-family:system-ui;margin-top:6px;line-height:1.5;">Balance is on hand minus what the selected products need. Other RMO orders that also need a part are listed under its balance, not subtracted. On hand is the exact Part # on the RMO sheet. Open POs are the purchasing sheet\u2019s lines not yet ticked received, less anything the notes record as already in; only lines with a PO # count toward covering a shortfall.</div>'
+    + '<div style="font-size:10px;color:#5f5e5a;font-family:system-ui;margin-top:6px;line-height:1.5;">Balance is on hand minus what the selected products need. Other RMO orders that also need a part are listed under its balance, not subtracted. On hand is the exact Part # on the RMO sheet. Open POs are the purchasing sheet\u2019s lines not yet ticked received, less anything the notes record as already in; only lines with a PO # count toward covering a shortfall. A drum pulled for a blend in the last ' + RETURN_WINDOW_DAYS + ' days whose lot now reads empty is noted as expected back (pulled less needed, from the pick sheet); it is an estimate and is not added to On hand or Balance.</div>'
     + '</div>';
 }
 
 function renderReadiness() {
-  fetchInventoryIfNeeded(); fetchDemandIfNeeded(); fetchOpenPOsIfNeeded(); refreshStockFeedsIfStale();
+  fetchInventoryIfNeeded(); fetchDemandIfNeeded(); fetchOpenPOsIfNeeded(); fetchMaterialsIfNeeded(); refreshStockFeedsIfStale();
   var content = document.getElementById('content');
   if (!rmoBlocks.length) {
     content.innerHTML = '<div style="padding:28px;text-align:center;color:#5f5e5a;font-size:12px;font-style:italic;font-family:system-ui;">' + (demandLoaded ? 'The RMO demand sheet has no products on it.' : 'Loading the RMO demand sheet…') + '</div>';
