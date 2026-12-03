@@ -13995,6 +13995,8 @@ function _stockCompositionHTML(m, unit) {
   + '</div>';
 }
 
+var _matOutOpen = false;   // the Out for blends line's list of names
+function toggleMatOut() { _matOutOpen = !_matOutOpen; renderMaterials(); }
 // Open a material's row from a link elsewhere on the page (the drums-out line).
 function matJumpTo(idx) {
   var list = window._matList || [];
@@ -17165,28 +17167,38 @@ function renderMaterialsImpl() {
       + 'Every material with stock is listed whether or not it was drawn.'
       + '</div>';
   }
-  // Materials that read empty but have a drum out for a blend, named so nobody has to
-  // scan 160 rows for an amber note. Each name opens its row.
+  // Materials that read empty but have a drum out for a blend. One quiet line in the
+  // Expiration line's style (Alex found the boxed list excessive, 2026-12-03); the count
+  // unfolds the names, and each name opens its row.
   var _outLine = '';
   (function(){
-    var hits = [];
+    var hits = [], kg = 0, sg = 0;
     matList.forEach(function(m, i){
       if (!(m.stock == null || m.stock <= 0.01)) return;
       var r = _matReturn(m);
-      if (r) hits.push({ m: m, i: i, r: r });
+      if (!r) return;
+      var u = matUnit(m.name) === 'softgels' ? 'softgels' : 'kg';
+      if (u === 'kg') kg += r.qty; else sg += r.qty;
+      hits.push({ m: m, i: i, r: r, u: u });
     });
     if (!hits.length) return;
-    _outLine = '<div style="margin:-4px 0 12px;padding:8px 12px;border:0.5px solid #5a4a1e;border-radius:8px;background:rgba(239,159,39,0.08);font-size:12px;color:#e8e6e0;font-family:system-ui;line-height:1.6;">'
-      + '<span style="color:#FAC775;font-weight:500;">' + hits.length + ' material' + (hits.length === 1 ? ' reads' : 's read') + ' empty with a drum out for a blend:</span> '
-      + hits.map(function(h){
-          var u = matUnit(h.m.name) === 'softgels' ? 'softgels' : 'kg';
-          return '<span onclick="matJumpTo(' + h.i + ')" title="' + esc(_rdyReturnTip(h.r, u)) + '" style="cursor:pointer;color:#85B7EB;white-space:nowrap;">'
-            + esc(h.m.name) + '</span> <span style="color:#888780;white-space:nowrap;">(~' + fmtStockQty(h.r.qty) + ' ' + u + ' back)</span>';
-        }).join('<span style="color:#3a3a38;"> &middot; </span>')
-      + '<div style="font-size:10px;color:#888780;margin-top:2px;">Pulled for a blend in the last ' + RETURN_WINDOW_DAYS + ' days; the rest should go back into inventory once it is weighed. Estimated from the pick sheet (pulled less needed), so not counted in On hand.</div>'
+    var tot = [kg > 0 ? fmtStockQty(kg) + ' kg' : '', sg > 0 ? fmtStockQty(sg) + ' softgels' : ''].filter(Boolean).join(' + ');
+    _outLine = '<div id="mat-out-line" data-anchor style="margin:-4px 0 12px;font-size:11px;color:#888780;font-family:system-ui;">'
+      + '<div style="display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;">'
+        + '<span style="font-size:10px;font-weight:500;color:#888780;text-transform:uppercase;letter-spacing:.04em;">Out for blends</span>'
+        + '<span onclick="toggleMatOut()" title="Pulled for a blend in the last ' + RETURN_WINDOW_DAYS + ' days; the rest should go back into inventory once it is weighed. Estimated from the pick sheet (pulled less needed), so not counted in On hand." style="border-bottom:1px dotted #3d3524;cursor:pointer;">'
+          + '<span style="color:#FAC775;">' + hits.length + ' material' + (hits.length === 1 ? '' : 's') + '</span> read' + (hits.length === 1 ? 's' : '') + ' empty, ~' + tot + ' expected back'
+          + (_matOutOpen ? ' \u25b4' : ' \u25be') + '</span>'
+      + '</div>'
+      + (_matOutOpen
+          ? '<div style="margin-top:4px;line-height:1.7;">' + hits.map(function(h){
+              return '<span style="white-space:nowrap;"><span onclick="matJumpTo(' + h.i + ')" title="' + esc(_rdyReturnTip(h.r, h.u)) + '" style="cursor:pointer;color:#85B7EB;">'
+                + esc(h.m.name) + '</span> ~' + fmtStockQty(h.r.qty) + ' ' + h.u + '</span>';
+            }).join('<span style="color:#3a3a38;"> &middot; </span>') + '</div>'
+          : '')
       + '</div>';
   })();
-  var _overHTML = _gapLine + _outLine + _overAlert + (_stockOveragesOpen ? stockOveragePanelHTML() : '')
+  var _overHTML = _gapLine + _overAlert + (_stockOveragesOpen ? stockOveragePanelHTML() : '')
     + _blindLine + (_stockBlindOpen ? stockBlindPanelHTML() : '');
   if (matView === 'lothealth' && materialsFefoOnly) {
     content.innerHTML = pickerHTML + _overHTML + _covHTML + expiryExposurePanelHTML()
@@ -17195,7 +17207,7 @@ function renderMaterialsImpl() {
     filterMaterials();
     return;
   }
-  content.innerHTML = pickerHTML + _overHTML + _covHTML + expiryExposurePanelHTML()
+  content.innerHTML = pickerHTML + _overHTML + _covHTML + _outLine + expiryExposurePanelHTML()
     + (_expiryIssuesOpen ? expiryIssuesPanelHTML() : '')
     +'<div id="mat-table-card" data-anchor style="background:#1e2124;border:0.5px solid #2c2c2a;border-radius:12px;overflow:hidden;">'
     +'<div style="overflow-x:auto;"><table class="mat-table" style="width:100%;font-family:system-ui;table-layout:fixed;">'
