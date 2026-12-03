@@ -16699,10 +16699,13 @@ function renderMaterialsImpl() {
       m.dormantParts.sort();
     }
     // Forthcoming demand (KG committed/forecast on the books) joined by Part #, and
-    // the net position after fulfilling it. Net is only meaningful when on-hand is
-    // tracked; null stock → null net.
+    // the net position after fulfilling it. Null stock means no inventory row for any
+    // part (On hand stays "—", kept apart from a counted 0), but nothing recorded against
+    // a commitment is still Short by the whole commitment: a drum pulled for a blend drops
+    // its part's row entirely (Dendrobium 10-114, 2026-12-03, read "—" while 18.31 kg was
+    // committed). With nothing committed there is no position to state, so it stays null.
     m.demand = demandForParts(stockParts);
-    m.afterDemand = (m.stock != null) ? (m.stock - m.demand) : null;
+    m.afterDemand = (m.stock != null) ? (m.stock - m.demand) : (m.demand > 0 ? -m.demand : null);
     // Expiry position across every lot of every part in the group, walked FEFO
     // against this material's own run rate. Uses avg3 when it exists, else avg6 —
     // recent pace is the better predictor of what will actually burn down.
@@ -16844,15 +16847,26 @@ function renderMaterialsImpl() {
   // Available badge: net = on-hand − committed. "Surplus" (green) when >= 0,
   // "Short" (red) when negative — the word carries the sign, so the value is shown
   // absolute. Null on-hand → "—". Runway nuance now lives in the Cover column.
-  function afterBadge(net, demand, u){
+  function afterBadge(net, demand, u, ret){
     if (net == null) return '<span style="color:#5f5e5a;font-size:12px;">—</span>';
     var bg, txt, word, val;
     if (net < 0) { bg='#791F1F'; txt='#F09595'; word='Short'; val=-net; }
     else { bg='#085041'; txt='#9FE1CB'; word='Surplus'; val=net; }
+    // A drum out for a blend (pendingReturnsByPart) marks a Short with an asterisk: the
+    // figure stands, the tooltip says what coming back would make of it.
+    var tip = '';
+    if (net < 0 && ret && ret.qty > 0) {
+      word += '*';
+      var left = net + ret.qty;
+      tip = '~' + fmtStockQty(ret.qty) + ' ' + u + ' expected back from a drum pulled for a blend ('
+        + ret.drums.map(function(d){ return d.t; }).join(', ') + '), not counted here. '
+        + (left >= 0 ? 'Once it is back this would be covered (+' + fmtStockQty(left) + ' ' + u + ').'
+                     : 'Once it is back this would still be short by ' + fmtStockQty(-left) + ' ' + u + '.');
+    }
     // Fixed-min-width pill, centered, word stacked above the quantity. The vertical
     // metrics (line-heights + 4px vertical padding) match renderCoverCell so the
     // Cover label/bar line up with the word/quantity in the adjacent column.
-    return '<span style="display:inline-flex;flex-direction:column;align-items:center;justify-content:center;min-width:86px;box-sizing:border-box;padding:4px 8px;border-radius:5px;background:'+bg+';color:'+txt+';font-family:system-ui;white-space:nowrap;">'
+    return '<span'+(tip?' title="'+esc(tip)+'"':'')+' style="display:inline-flex;flex-direction:column;align-items:center;justify-content:center;min-width:86px;box-sizing:border-box;padding:4px 8px;border-radius:5px;background:'+bg+';color:'+txt+';font-family:system-ui;white-space:nowrap;'+(tip?'cursor:help;':'')+'">'
       +'<span style="font-size:9px;font-weight:500;letter-spacing:.03em;line-height:14px;">'+word+'</span>'
       +'<span style="font-size:11px;font-weight:500;line-height:15px;">'+fmtStockQty(val)+' '+u+'</span>'
       +'</span>';
@@ -16891,7 +16905,8 @@ function renderMaterialsImpl() {
     var sg=isSoftgel(m.name), unit=matUnit(m.name), unitS=matUnitShort(m.name);
     function fmt(v){ return v>0?fmtUsageQty(v)+' '+unitS:'—'; }
     // Months of supply = on-hand ÷ 3-mo avg burn. Null (no usage history) → em dash.
-    var monthsCover = computeMonthsOfCover(m.stock, m.avg3);
+    // Same rule as Available: no row but something committed reads as 0 on hand.
+    var monthsCover = computeMonthsOfCover(m.stock != null ? m.stock : (m.demand > 0 ? 0 : null), m.avg3);
     // Grouped rows list the whole SKU-group roster on the subline, not just the parts
     // consumed in this window — the kg columns already span every part in the group,
     // so showing only consumed parts made the row look like it was missing parts.
@@ -16938,7 +16953,7 @@ function renderMaterialsImpl() {
       +'</td>'
       +'<td class="mat-c-onhand" style="text-align:right;padding:8px 10px;font-size:12px;font-weight:500;color:#85B7EB;white-space:nowrap;">'+(invLoading?'<span class="inv-skel" style="width:46px;"></span>':fmtStock(m.stock,unitS)+_matReturnNote(m,unitS,unit==='softgels'?'softgels':'kg'))+'</td>'
       +'<td class="mat-c-committed" style="text-align:right;padding:8px 10px;font-size:12px;color:#888780;white-space:nowrap;">'+(demLoading?'<span class="inv-skel" style="width:42px;"></span>':fmtDemand(m.demand,unitS))+'</td>'
-      +'<td class="mat-c-avail" style="text-align:center;padding:8px 10px;white-space:nowrap;">'+((invLoading||demLoading)?'<span class="inv-skel" style="width:50px;"></span>':afterBadge(m.afterDemand,m.demand,unitS))+'</td>'
+      +'<td class="mat-c-avail" style="text-align:center;padding:8px 10px;white-space:nowrap;">'+((invLoading||demLoading)?'<span class="inv-skel" style="width:50px;"></span>':afterBadge(m.afterDemand,m.demand,unitS,_matReturn(m)))+'</td>'
       +(invLoading?'<td class="mat-col-cover mat-seam" style="text-align:center;padding:8px 10px;"><span class="inv-skel" style="width:54px;"></span></td>':renderCoverCell(monthsCover))
       +(invLoading?'<td class="mat-c-expiry mat-seam" style="text-align:center;padding:8px 10px;"><span class="inv-skel" style="width:56px;"></span></td>':renderExpiryCell(m,unit))
       +'<td class="mat-c-hist" style="text-align:right;padding:8px 10px;font-size:12px;font-weight:500;color:#e8e6e0;white-space:nowrap;">'+fmt(m.lastMonth)+'</td>'
